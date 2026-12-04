@@ -1,45 +1,35 @@
-# Pg Doc Store 
+# pg-docstore
 
-[![Process Pull Request](https://github.com/formation-res/pg-docstore/actions/workflows/pr_master.yaml/badge.svg)](https://github.com/formation-res/pg-docstore/actions/workflows/pr_master.yaml)
+[![Build and test](https://github.com/formation-res/pg-docstore/actions/workflows/pr_master.yaml/badge.svg)](https://github.com/formation-res/pg-docstore/actions/workflows/pr_master.yaml)
 
-Pg-docstore is a kotlin library that allows you to use postgres as a json document store from Kotlin.
+pg-docstore is a typed document repository for Kotlin/JVM backends, backed by PostgreSQL. If you liked saving whole objects in a NoSQL store and want PostgreSQL transactions and indexes, this is for you. Define a serializable Kotlin model, save it as one JSON document, and read it back as the same type. Nested objects, lists, and maps can live together in a single row.
 
-## Why
+## The design
 
-Document stores are very useful in some applications and while popular in the nosql world, sql databases like
-postgres provide a lot of nice functionality ant performance and is therefore a popular choice for data storage.
-Using postgres as a document store makes a lot of sense. Transactionality ensures that your data is safe. You can use any
-of a wide range of managed and cloud based service providers or just host it yourself.
+pg-docstore takes an opinionated approach to persistence. Skip the ORM mapping and work with documents through a repository. Give each document a stable ID, decide which fields you want to search, and use PostgreSQL to commit related changes together. Your document stores can live alongside relational tables in the same database.
 
-At FORMATION, we use pg-docstore to store millions of documents of different types. We use Elasticsearch for querying, aggregations, and other functionality and therefore have no need
-for the elaborate querying support in databases. But we do like to keep our data safe, which is why we like postgres.
-Additionally, we like having a clear separation between what we store and what we query on. So, our architecture includes
-an ETL pipeline that builds our search index from the raw data in pg-docstore.
+Each store keeps the payload as JSON text alongside columns for IDs, timestamps, tags, and search text. Adding a field to the payload leaves the table layout alone. Your Kotlin serializer still needs to read older documents, so give new fields defaults where appropriate.
 
-## Building and testing
+This fits records you usually read and write as a unit. If your application is built around relational joins and constraints, JetBrains Exposed offers a Kotlin SQL DSL and entity mapping. Spring Data JPA provides repositories for JPA-managed entities, and jOOQ is an option if you want to build type-safe SQL queries. [JetBrains Exposed](https://www.jetbrains.com/help/exposed/about.html) · [Spring Data JPA](https://spring.io/projects/spring-data-jpa) · [jOOQ](https://www.jooq.org/doc/latest/manual/getting-started/use-cases/jooq-as-a-standalone-sql-builder/)
 
-Java 25 or newer and Docker Compose are required. The library targets Java 25;
-local builds can run on JDK 26. CI tests JDK 25 and 26 with PostgreSQL 18,
-and JDK 25 with PostgreSQL 16.
+## What you can do
 
-```sh
-./gradlew build dokkaJar
-```
+- **Store and update whole documents.** Use kotlinx.serialization and a typed `DocStore<T>` for CRUD, upserts, and exact ID lookups. The read-modify-write API locks the row while applying your update.
+- **Commit changes across stores.** Write to several document types and tables in one PostgreSQL transaction when their stores share a data source.
+- **Query in PostgreSQL.** Compose filters on IDs, extracted tags, update timestamps, and selected fields inside the JSON. Find, count, page through, or atomically delete matching documents.
+- **Add basic text search.** Supply a text extractor for fuzzy matching backed by a PostgreSQL `pg_trgm` index. Fuzzy results rank by similarity. Exact tags have a separate index.
+- **Work with coroutines.** Use suspend functions and Kotlin `Flow`. The library runs blocking JDBC work on Java virtual threads and can cancel in-flight statements.
+- **Process documents in bulk.** Batch writes and ID lookups, page by cursor, or stream a table for an export or a search index. Re-extract tags and text when you change what the application searches.
 
-Tests start a temporary PostgreSQL 18 container on `localhost:55432` and stop it
-afterward. To use a database you started yourself:
+## Project status
 
-```sh
-./gradlew check -PuseExistingPostgres=true -PtestJdbcUrl=jdbc:postgresql://localhost:55432/docstore
-```
+FORMATION uses pg-docstore in its backend for users, groups, and geoobjects. PostgreSQL handles document storage and lookups. We also use Elasticsearch for richer search and aggregations. The library is MIT-licensed, and version 1.3.4 is available from the public FORMATION Maven repository. [Releases](https://github.com/formation-res/pg-docstore/releases)
 
-The test database must be named `docstore`, with user `postgres` and password
-`secret`. Tests create and drop tables; use a dedicated test database.
-Dependency and plugin versions are in `gradle/libs.versions.toml`.
+The library targets Java 25. CI builds on JDK 25 and runs the integration tests against PostgreSQL 18. Schema setup requires the PostgreSQL `pg_trgm` extension.
 
-## Gradle
+## Install with Gradle
 
-Add the `maven.tryformation.com` repository:
+Add the FORMATION repository to your Gradle repository configuration.
 
 ```kotlin
 repositories {
@@ -47,54 +37,44 @@ repositories {
     maven("https://maven.tryformation.com/releases") {
         content {
             includeGroup("com.tryformation")
+            includeGroup("com.jillesvangurp")
         }
     }
 }
 ```
 
-And then the dependency to commonsMain or main:
+Add the dependency to your Kotlin/JVM module. Apply the `org.jetbrains.kotlin.plugin.serialization` plugin at the same version as your Kotlin plugin to use the `@Serializable` models below.
 
 ```kotlin
-    // check the latest release tag for the latest version
-    implementation("com.tryformation:pg-docstore:1.x.y")
+dependencies {
+    implementation("com.tryformation:pg-docstore:1.3.4")
+}
 ```
-
-## Features
-
-- document store with crud operations for storing and retrieving json documents
-- update function that retrieves, applies your lambda to the retrieved document, and then stores in a transaction.
-- serialization is done using kotlinx.serialization
-- efficient bulk insert/updates
-- efficient querying and dumping of the content of the store with database scrolls. We use this for our ETL pipeline.
-- nice Kotlin API with suspend functions, flows, strong typing, etc.
-
-This library builds on JDBC and the postgresql driver for that together with HikariCP and Java's virtual threads.
-
 
 ## Usage
 
 ### Connecting to the database
 
-Pg-docstore uses the jdbc posgresql driver to connect to Postgresql and virtual threads to make that non blocking.                 
+Use your application's PostgreSQL JDBC `DataSource` or create a HikariCP pool with
+`connectionPool`. Run the setup calls from a coroutine.
 
 ```kotlin
-// uses HikariCP but should work with any postgres datasource
 val connectionPool = connectionPool(
   jdbcUrl = "jdbc:postgresql://localhost:5432/docstore",
   username = "postgres",
   password = "secret",
 )
-connectionPool.dropDocStoreTable(tableName)
+val tableName = "docs"
 connectionPool.createDocStoreTable(tableName)
-
 ```
 
-The `reCreateDocStoreSchema` call applies the docstore table schema to a docs table and re-creates that.
+`createDocStoreTable` creates the table and indexes if needed. If your application role
+cannot install extensions, have a database administrator enable `pg_trgm` first.
+Reuse the pool for the lifetime of your application and close it on shutdown.
 
 ### Creating a store
 
-We'll use the following simple data class as our model. It's annotated with `@Serializable`. This enables
-model serialization using kotlinx.serialization.
+Annotate your document model with `@Serializable` so kotlinx.serialization can generate its serializer.
 
 ```kotlin
 @Serializable
@@ -106,7 +86,7 @@ data class MyModel(
 )
 ```
 
-Using this data class, we can now create a store.
+Pass the serializer and decide what to use as the document ID, search text, and exact-match tags.
 
 ```kotlin
 val store = DocStore(
@@ -114,93 +94,39 @@ val store = DocStore(
   serializationStrategy = MyModel.serializer(),
   tableName = tableName,
   idExtractor = MyModel::id,
-  // optional, used for text search
-  textExtractor = {
-    "${it.title} ${it.description}"
-  },
-  // optional, used for tag search
-  tagExtractor = {
-    it.categories
-  }
+  textExtractor = { listOfNotNull(it.title, it.description).joinToString(" ") },
+  tagExtractor = MyModel::categories
 )
 ```
 
-The call includes three optional arguments. The optional `idExtractor` extracts an id from your model,
-the default implementation simply looks for an `id` property by name but using a property reference is 
-slightly more efficient.
+The default ID extractor looks for an `id` property. Passing a property reference makes the
+choice explicit. The optional text and tag extractors populate indexed columns alongside the
+JSON payload. Here the title and description are searchable text, and categories are tags.
 
-To facilitate querying by plain text (using the text search facilities in postgresql) or tags, 
-there are the textExtractor and tagExtractor fields. This allows you to search across your 
-models without requiring a lot of knowledge about the internal structure of the json. The default 
-implementations simply return `null`. 
-
-In the example, we simply concatenate the title and description to enable text search and we use the 
-content of the categories field to enable tag search.
-
-### Create, read, update, and delete (CRUD) and querying
+### Create, read, update, and delete
 
 ```kotlin
-
-// do some crud
-val doc1 = MyModel("Number 1", "a first document", categories = listOf("foo"))
-store.create(doc1)
-
-store.getById(doc1.id)?.let {
-  println("Retrieved ${it.title}")
-}
-
-// you can only create the same id once
-try {
-  store.create(doc1)
-} catch (e: Exception) {
-  // fails
-  println("id already exists")
-}
-
-// you can force the conflict be handled
-// by overwriting the original
-store.create(
-  doc1.copy(title = "Numero Uno"),
-  onConflictUpdate = true
+val draft = MyModel(
+  title = "Draft release notes",
+  description = "Changes in the next release",
+  categories = listOf("release"),
 )
+store.create(draft)
 
-// now it is changed
-store.getById(doc1.id)?.let {
-  println("Changed title ${it.title}")
+val saved = store.getById(draft.id)
+check(saved == draft)
+
+val published = store.update(draft.id) { current ->
+  current.copy(title = "Release notes")
 }
+check(published.title == "Release notes")
 
-// This is a better way to do updates
-// update by id and modify the retrieved original
-store.update(doc1.id) { original ->
-  // modify the original
-  original.copy(title = "Number One")
-}
-
-// you can also do it like this
-store.update(doc1) { original ->
-  // still fetches the original
-  original.copy(title = "This is the one")
-}
-
-store.getById(doc1.id)?.let {
-  println("Now it is ${it.title}")
-}
-
-// delete a document
-store.delete(doc1)
-println("now it's gone: ${store.getById(doc1.id)}")
-
+store.delete(draft.id)
+check(store.getById(draft.id) == null)
 ```
 
-This prints:
-
-```text
-Retrieved Number 1
-id already exists
-Changed title Numero Uno
-Now it is This is the one
-now it's gone: null
-```
+`create(document)` expects a new ID. Pass `onConflictUpdate = true` to upsert a whole
+document, or use `update(id) { … }` to change the current value in a transaction.
 
 ### Multi-get
 
@@ -248,14 +174,8 @@ choosing a batch size: memory use, execution time, and lock duration depend on y
 
 ### Bulk inserting documents
 
-Inserting documents one at the time is not
-very efficient. If you have large amounts
-of documents, you should use bulkInsert.
-
-This works with lists or flows. If you use
-scrolling searches, which return a flow,
-you can efficiently update large amounts
-of documents in one go.
+Use `bulkInsert` to upsert documents in batches. It accepts an iterable, a sequence, or
+a flow, so you can feed it documents as you read or transform them.
 
 ```kotlin
 
@@ -269,8 +189,6 @@ flow {
         categories = listOf("bulk")
       )
     )
-    // ensure the documents don't have the same timestamp
-    delay(1.milliseconds)
   }
 }.let { f ->
   // bulk insert 40 at a time
@@ -280,20 +198,13 @@ flow {
 
 ### Querying
 
-Querying is a bit limited in pg-docstore; it's meant to 
-be used in combination with things like opensearch or
-elasticsearch.
-
-However, there are a few ways in which you can get documents
-out of the store.
+List recent documents, filter by tag, or stream matches for a job such as an export.
+Use `count` when you only need the row count.
 
 ```kotlin
 
-// documents are sorted by recency
-println(
-  "five most recent documents: ${
-    store.documentsByRecency(limit = 5).map { it.title }
-  }")
+val recent = store.documentsByRecency(limit = 5)
+println("Recent documents returned: ${recent.size}")
 // we can also scroll through the entire table
 // and count the number of documents in the flow
 println(
@@ -305,12 +216,9 @@ println(
     ).count()
   }"
 )
-// of course you can also do a select count(*) ...
 println(store.count())
 
-// The search can be restricted using tags
-// you need to set up the tagExtractor functino
-// in the DocStore params for this to work
+// Filter on tags populated by tagExtractor.
 println(
   "Just the bulk tagged documents: ${
     store.documentsByRecencyScrolling(
@@ -325,42 +233,35 @@ println(
 This prints:
 
 ```text
-five most recent documents: [Bulk 170, Bulk 178, Bulk 163, Bulk 194, Bulk 167]
+Recent documents returned: 5
 Total documents: 202
 202
 Just the bulk tagged documents: 200
 ```
 
-While no substitute for a proper search engine, postgres has some
-text search facilities. We use a simple trigram index which is great
-for common use cases for things like matching and ranking on ids,
-email addresses, parts of words, etc.
+Pass a search string to match against the text produced by your `textExtractor`.
+PostgreSQL's trigram similarity ranks fuzzy matches, which is useful for short names,
+codes, and fragments of words. Raise the similarity threshold for stricter matching.
 
 ```kotlin
 
 store.create(MyModel("The quick brown fox"))
 // or search on the extracted text
 println("Found:")
-store.documentsByRecency(
+val matches = store.documentsByRecency(
   query = "brown fox",
-  // will produce a lot of hits
-  // increase for stricter match
-  similarityThreshold = 0.01,
+  similarityThreshold = 0.3,
   limit = 5
-).forEach {
-  println("-${it.title}")
-}
+)
+check(matches.single().title == "The quick brown fox")
+matches.forEach { println(it.title) }
 ```
 
 This prints:
 
 ```text
 Found:
--The quick brown fox
--Foo
--Bar
--Bulk 3
--Bulk 1
+The quick brown fox
 ```
 
 ### Composing filters
@@ -370,13 +271,12 @@ Tags come from the store's `tagExtractor`. PostgreSQL can use the standard GIN t
 exact tag predicates. `idsIn` matches the row ID, which can differ from the document's ID.
 `updatedAt` filters the row's update timestamp using inclusive bounds.
 
-For example, match bulk documents assigned to either team and exclude archived documents.
+This filter matches bulk documents and excludes anything tagged as archived or a draft.
 
 ```kotlin
 val filter = allOf(
   tagsAll("bulk"),
-  tagsAny("team:a", "team:b"),
-  not(tagsAny("archived")),
+  not(tagsAny("archived", "draft")),
 )
 
 val documents = store.find(filter, limit = 20)
@@ -428,37 +328,45 @@ implementations can opt in by overriding the new methods.
 
 ### Transactions
 
-Use `reExtract(preserveTimestamps = true)` to backfill extracted tags/text without
-rewriting JSON or changing storage timestamps. Unchanged projections are skipped and
-concurrent JSON changes win; audit after the pass before enabling dependent reads.
-
 Single-statement writes commit automatically. Use `transact` to group operations atomically.
 Updates lock the document row before running your callback and join the enclosing transaction.
 Bulk inserts commit each chunk independently unless explicitly wrapped in `transact`.
 
-The `transact` function supplies a store bound to one connection. Use that store for all operations
-in the transaction, sequentially, and collect any flows before returning. Nested calls reuse the
-transaction without creating savepoints. Keep update callbacks short because they hold a row lock.
+Use the bound store that `transact` supplies, and keep update callbacks short because they hold
+a row lock. To write across tables, import the `com.tryformation.pgdocstore.transact` extension
+and bind each store inside `DataSource.transact`.
 
-To update different tables and document types atomically, use the `DataSource.transact` extension
-and bind each store to its transaction:
+For example, save a document and its audit entry in one transaction.
 
 ```kotlin
-import com.tryformation.pgdocstore.transact
+@Serializable
+data class AuditEntry(
+  val id: String,
+  val documentId: String,
+  val action: String,
+)
 
-dataSource.transact {
-    val users = bind(userStore)
-    val memberships = bind(membershipStore)
+connectionPool.createDocStoreTable("doc_audit")
+val auditStore = DocStore(
+  dataSource = connectionPool,
+  serializationStrategy = AuditEntry.serializer(),
+  tableName = "doc_audit",
+  idExtractor = AuditEntry::id,
+)
 
-    users.update(userId) { it.copy(/* user changes */) }
-    memberships.update(membershipId) { it.copy(/* membership changes */) }
+val document = MyModel(title = "Quarterly report")
+val audit = AuditEntry(UUID.randomUUID().toString(), document.id, "created")
+connectionPool.transact {
+  bind(store).create(document)
+  bind(auditStore).create(audit)
 }
+check(store.getById(document.id) == document)
+check(auditStore.getById(audit.id) == audit)
 ```
 
 All participating stores must be concrete `DocStore<T>` instances created with the exact same
-`DataSource` instance. `bind` returns an `IDocStore<T>` with its original serialization, tag, text,
-and ID configuration. Original, unbound stores continue to use their own connections.
-No schema changes or database constraints are required.
+`DataSource` instance. `bind` returns an `IDocStore<T>` that uses the transaction connection and
+keeps the original store's configuration.
 
 The block returns its result and commits all bound-store writes together. An exception or cancellation
 rolls them back together. Bound stores and transaction scopes expire when the block ends; later use
@@ -546,28 +454,41 @@ Scrolling uses a PostgreSQL cursor with a positive fetch size. The flow holds a 
 for the duration of collection, including time spent waiting for a slow consumer. Completion and cancellation
 close the cursor and release an owned connection. Inside `transact`, the flow reuses the transaction's connection.
 
-`reExtract()` refreshes tags and searchable text in bounded pages. It preserves document JSON, explicit row ids,
-and creation timestamps. Refreshed rows receive a new `updated_at` timestamp. Concurrent updates and deletions
-take precedence; rows whose JSON changed after being read are skipped.
-Run it again if those rows also need refreshing. Wrap it in `transact` when the entire refresh must be atomic.
+`reExtract()` refreshes tags and searchable text in bounded pages. It preserves document JSON, explicit row IDs,
+and creation timestamps. By default, refreshed rows receive a new `updated_at` timestamp. Use
+`reExtract(preserveTimestamps = true)` to leave timestamps intact and skip rows whose extracted values already
+match. Concurrent changes to the JSON and deletions take precedence. Run another pass for any rows skipped
+because of concurrent updates. Wrap the call in `transact` when the entire refresh must be atomic.
 
-## Future work
+## Building and testing
 
-As FORMATION grows, we will no doubt need more features. Some features that come to mind are sharding, utilizing some of
-the json features in postgres, geospatial features, or other featutes.
+Use JDK 25 or newer and Docker Compose. Dependency and plugin versions are in
+[`gradle/libs.versions.toml`](gradle/libs.versions.toml).
 
-## Development status
+```sh
+./gradlew build dokkaJar
+```
 
-This is a relatively new project; so there may be some bugs, design flaws, etc. However, I've implemented similar
-stores many times before in past projects and I think I know what I'm doing. If it works for us, it might also work 
-for you.
+Tests start a temporary PostgreSQL 18 container on `localhost:55432` and stop it afterward. To use a dedicated
+test database you started yourself, run the following command. Tests create and drop tables. The database
+must be named `docstore`, with user `postgres` and password `secret`.
 
-Give it a try!
+```sh
+./gradlew check -PuseExistingPostgres=true -PtestJdbcUrl=jdbc:postgresql://localhost:55432/docstore
+```
+
+The tests also generate this README. Edit the prose and Kotlin examples in
+[the documentation sources](src/test/kotlin/com/tryformation/pgdocstore/docs) and run the documentation test
+to regenerate it.
+
+```sh
+./gradlew test --tests '*DocGenerationTest' --rerun
+```
 
 ## License and contributing
 
-The code is provided as is under the [MIT](LICENSE.md). If you are planning to make a contribution, please
-reach out via the issue tracker first.
+pg-docstore is available under the [MIT License](LICENSE.md). Use the issue tracker to report bugs and
+discuss proposed contributions before starting work. [Issue tracker](https://github.com/formation-res/pg-docstore/issues)
 
 This readme is generated with [kotlin4example](https://github.com/jillesvangurp/kotlin4example)
 
