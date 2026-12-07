@@ -4,25 +4,38 @@ Scrolling uses a PostgreSQL cursor with a positive fetch size. The flow holds a 
 for the duration of collection, including time spent waiting for a slow consumer. Completion and cancellation
 close the cursor and release an owned connection. Inside `transact`, the flow reuses the transaction's connection.
 
-`reExtract()` refreshes tags and searchable text in bounded pages. It preserves document JSON, explicit row ids,
-and creation timestamps. Refreshed rows receive a new `updated_at` timestamp. Concurrent updates and deletions
-take precedence; rows whose JSON changed after being read are skipped.
-Run it again if those rows also need refreshing. Wrap it in `transact` when the entire refresh must be atomic.
+`reExtract()` refreshes tags and searchable text in bounded pages. It preserves document JSON, explicit row IDs,
+and creation timestamps. By default, refreshed rows receive a new `updated_at` timestamp. Use
+`reExtract(preserveTimestamps = true)` to leave timestamps intact and skip rows whose extracted values already
+match. Concurrent changes to the JSON and deletions take precedence. Run another pass for any rows skipped
+because of concurrent updates. Wrap the call in `transact` when the entire refresh must be atomic.
 
-## Future work
+## Building and testing
 
-As FORMATION grows, we will no doubt need more features. Some features that come to mind are sharding, utilizing some of
-the json features in postgres, geospatial features, or other featutes.
+Use JDK 25 or newer and Docker Compose. Dependency and plugin versions are in
+[`gradle/libs.versions.toml`](gradle/libs.versions.toml).
 
-## Development status
+```sh
+./gradlew build dokkaJar
+```
 
-This is a relatively new project; so there may be some bugs, design flaws, etc. However, I've implemented similar
-stores many times before in past projects and I think I know what I'm doing. If it works for us, it might also work 
-for you.
+Tests start a temporary PostgreSQL 18 container on `localhost:55432` and stop it afterward. To use a dedicated
+test database you started yourself, run the following command. Tests create and drop tables. The database
+must be named `docstore`, with user `postgres` and password `secret`.
 
-Give it a try!
+```sh
+./gradlew check -PuseExistingPostgres=true -PtestJdbcUrl=jdbc:postgresql://localhost:55432/docstore
+```
+
+The tests also generate this README. Edit the prose and Kotlin examples in
+[the documentation sources](src/test/kotlin/com/tryformation/pgdocstore/docs) and run the documentation test
+to regenerate it.
+
+```sh
+./gradlew test --tests '*DocGenerationTest' --rerun
+```
 
 ## License and contributing
 
-The code is provided as is under the [MIT](LICENSE.md). If you are planning to make a contribution, please
-reach out via the issue tracker first.
+pg-docstore is available under the [MIT License](LICENSE.md). Use the issue tracker to report bugs and
+discuss proposed contributions before starting work. [Issue tracker](https://github.com/formation-res/pg-docstore/issues)

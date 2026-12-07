@@ -11,10 +11,9 @@ import com.tryformation.pgdocstore.dropDocStoreTable
 import com.tryformation.pgdocstore.not
 import com.tryformation.pgdocstore.tagsAll
 import com.tryformation.pgdocstore.tagsAny
+import com.tryformation.pgdocstore.transact
 import java.io.File
 import java.util.UUID
-import kotlin.time.Duration.Companion.milliseconds
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.count
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
@@ -35,10 +34,7 @@ class DocGenerationTest {
     @Test
     fun `generate docs`() {
         File(".", "README.md").writeText(
-            """
-            # Pg Doc Store 
-            
-        """.trimIndent().trimMargin() + "\n\n" + readmeMd.value
+            "# pg-docstore\n\n" + generateReadme().value
         )
     }
 }
@@ -46,7 +42,7 @@ class DocGenerationTest {
 val tableName = "docs"
 
 @Suppress("UNUSED_VARIABLE")
-val readmeMd = sourceGitRepository.md {
+private fun generateReadme() = sourceGitRepository.md {
     logger.info { "creating connection" }
 
     val connectionPool = connectionPool(
@@ -77,39 +73,37 @@ val readmeMd = sourceGitRepository.md {
             serializationStrategy = MyModel.serializer(),
             tableName = tableName,
             idExtractor = MyModel::id,
-            // optional, used for text search
-            // FIXME  using lambdas here  somehow hangs the transaction - co-routine weirdness?!
-            textExtractor = MyModel::title,
+            textExtractor = { listOfNotNull(it.title, it.description).joinToString(" ") },
             tagExtractor = MyModel::categories
         )
 
         subSection("Connecting to the database") {
             +"""
-                Pg-docstore uses the jdbc posgresql driver to connect to Postgresql and virtual threads to make that non blocking.                 
+                Use your application's PostgreSQL JDBC `DataSource` or create a HikariCP pool with
+                `connectionPool`. Run the setup calls from a coroutine.
             """.trimIndent()
 
             example(runExample = false) {
-                // uses HikariCP but should work with any postgres datasource
                 val connectionPool = connectionPool(
                     jdbcUrl = "jdbc:postgresql://localhost:5432/docstore",
                     username = "postgres",
                     password = "secret",
                 )
-                connectionPool.dropDocStoreTable(tableName)
+                val tableName = "docs"
                 connectionPool.createDocStoreTable(tableName)
-
             }
 
             +"""
-                The `reCreateDocStoreSchema` call applies the docstore table schema to a docs table and re-creates that.
+                `createDocStoreTable` creates the table and indexes if needed. If your application role
+                cannot install extensions, have a database administrator enable `pg_trgm` first.
+                Reuse the pool for the lifetime of your application and close it on shutdown.
             """.trimIndent()
         }
         logger.info { "store creation" }
 
         subSection("Creating a store") {
             +"""
-                We'll use the following simple data class as our model. It's annotated with `@Serializable`. This enables
-                model serialization using kotlinx.serialization.
+                Annotate your document model with `@Serializable` so kotlinx.serialization can generate its serializer.
             """.trimIndent()
 
             example {
@@ -123,7 +117,7 @@ val readmeMd = sourceGitRepository.md {
             }
 
             +"""
-                Using this data class, we can now create a store.
+                Pass the serializer and decide what to use as the document ID, search text, and exact-match tags.
             """.trimIndent()
             example {
                 val store = DocStore(
@@ -131,93 +125,44 @@ val readmeMd = sourceGitRepository.md {
                     serializationStrategy = MyModel.serializer(),
                     tableName = tableName,
                     idExtractor = MyModel::id,
-                    // optional, used for text search
-                    textExtractor = {
-                        "${it.title} ${it.description}"
-                    },
-                    // optional, used for tag search
-                    tagExtractor = {
-                        it.categories
-                    }
+                    textExtractor = { listOfNotNull(it.title, it.description).joinToString(" ") },
+                    tagExtractor = MyModel::categories
                 )
             }
             +"""
-                The call includes three optional arguments. The optional `idExtractor` extracts an id from your model,
-                the default implementation simply looks for an `id` property by name but using a property reference is 
-                slightly more efficient.
-                
-                To facilitate querying by plain text (using the text search facilities in postgresql) or tags, 
-                there are the textExtractor and tagExtractor fields. This allows you to search across your 
-                models without requiring a lot of knowledge about the internal structure of the json. The default 
-                implementations simply return `null`. 
-                
-                In the example, we simply concatenate the title and description to enable text search and we use the 
-                content of the categories field to enable tag search.
+                The default ID extractor looks for an `id` property. Passing a property reference makes the
+                choice explicit. The optional text and tag extractors populate indexed columns alongside the
+                JSON payload. Here the title and description are searchable text, and categories are tags.
             """.trimIndent()
         }
 
         logger.info { "CRUD" }
 
-        subSection("Create, read, update, and delete (CRUD) and querying") {
-            runCatching {
-                example {
+        subSection("Create, read, update, and delete") {
+            example {
+                val draft = MyModel(
+                    title = "Draft release notes",
+                    description = "Changes in the next release",
+                    categories = listOf("release"),
+                )
+                store.create(draft)
 
-                    // do some crud
-                    val doc1 = MyModel("Number 1", "a first document", categories = listOf("foo"))
-                    store.create(doc1)
+                val saved = store.getById(draft.id)
+                check(saved == draft)
 
-                    store.getById(doc1.id)?.let {
-                        println("Retrieved ${it.title}")
-                    }
-
-                    // you can only create the same id once
-                    try {
-                        store.create(doc1)
-                    } catch (e: Exception) {
-                        // fails
-                        println("id already exists")
-                    }
-
-                    // you can force the conflict be handled
-                    // by overwriting the original
-                    store.create(
-                        doc1.copy(title = "Numero Uno"),
-                        onConflictUpdate = true
-                    )
-
-                    // now it is changed
-                    store.getById(doc1.id)?.let {
-                        println("Changed title ${it.title}")
-                    }
-
-                    // This is a better way to do updates
-                    // update by id and modify the retrieved original
-                    store.update(doc1.id) { original ->
-                        // modify the original
-                        original.copy(title = "Number One")
-                    }
-
-                    // you can also do it like this
-                    store.update(doc1) { original ->
-                        // still fetches the original
-                        original.copy(title = "This is the one")
-                    }
-
-                    store.getById(doc1.id)?.let {
-                        println("Now it is ${it.title}")
-                    }
-
-                    // delete a document
-                    store.delete(doc1)
-                    println("now it's gone: ${store.getById(doc1.id)}")
-
-                }.let {
-                    +"""
-                    This prints:
-                """.trimIndent()
-                    mdCodeBlock(it.stdOut, "text")
+                val published = store.update(draft.id) { current ->
+                    current.copy(title = "Release notes")
                 }
-            }
+                check(published.title == "Release notes")
+
+                store.delete(draft.id)
+                check(store.getById(draft.id) == null)
+            }.result.getOrThrow()
+
+            +"""
+                `create(document)` expects a new ID. Pass `onConflictUpdate = true` to upsert a whole
+                document, or use `update(id) { … }` to change the current value in a transaction.
+            """.trimIndent()
         }
         logger.info { "mget" }
 
@@ -268,14 +213,8 @@ val readmeMd = sourceGitRepository.md {
         }
         subSection("Bulk inserting documents") {
             +"""
-                Inserting documents one at the time is not
-                very efficient. If you have large amounts
-                of documents, you should use bulkInsert.
-                
-                This works with lists or flows. If you use
-                scrolling searches, which return a flow,
-                you can efficiently update large amounts
-                of documents in one go.
+                Use `bulkInsert` to upsert documents in batches. It accepts an iterable, a sequence, or
+                a flow, so you can feed it documents as you read or transform them.
             """.trimIndent()
             example {
 
@@ -289,8 +228,6 @@ val readmeMd = sourceGitRepository.md {
                                 categories = listOf("bulk")
                             )
                         )
-                        // ensure the documents don't have the same timestamp
-                        delay(1.milliseconds)
                     }
                 }.let { f ->
                     // bulk insert 40 at a time
@@ -302,21 +239,14 @@ val readmeMd = sourceGitRepository.md {
 
         subSection("Querying") {
             +"""
-                Querying is a bit limited in pg-docstore; it's meant to 
-                be used in combination with things like opensearch or
-                elasticsearch.
-                
-                However, there are a few ways in which you can get documents
-                out of the store.
+                List recent documents, filter by tag, or stream matches for a job such as an export.
+                Use `count` when you only need the row count.
             """.trimIndent()
 
             example {
 
-                // documents are sorted by recency
-                println(
-                    "five most recent documents: ${
-                        store.documentsByRecency(limit = 5).map { it.title }
-                    }")
+                val recent = store.documentsByRecency(limit = 5)
+                println("Recent documents returned: ${recent.size}")
                 // we can also scroll through the entire table
                 // and count the number of documents in the flow
                 println(
@@ -328,12 +258,9 @@ val readmeMd = sourceGitRepository.md {
                         ).count()
                     }"
                 )
-                // of course you can also do a select count(*) ...
                 println(store.count())
 
-                // The search can be restricted using tags
-                // you need to set up the tagExtractor functino
-                // in the DocStore params for this to work
+                // Filter on tags populated by tagExtractor.
                 println(
                     "Just the bulk tagged documents: ${
                         store.documentsByRecencyScrolling(
@@ -351,26 +278,24 @@ val readmeMd = sourceGitRepository.md {
             }
 
             +"""
-                While no substitute for a proper search engine, postgres has some
-                text search facilities. We use a simple trigram index which is great
-                for common use cases for things like matching and ranking on ids,
-                email addresses, parts of words, etc.
+                Pass a search string to match against the text produced by your `textExtractor`.
+                PostgreSQL's trigram similarity ranks fuzzy matches, which is useful for short names,
+                codes, and fragments of words. Raise the similarity threshold for stricter matching.
             """.trimIndent()
             example {
 
                 store.create(MyModel("The quick brown fox"))
                 // or search on the extracted text
                 println("Found:")
-                store.documentsByRecency(
+                val matches = store.documentsByRecency(
                     query = "brown fox",
-                    // will produce a lot of hits
-                    // increase for stricter match
-                    similarityThreshold = 0.01,
+                    similarityThreshold = 0.3,
                     limit = 5
-                ).forEach {
-                    println("-${it.title}")
-                }
+                )
+                check(matches.single().title == "The quick brown fox")
+                matches.forEach { println(it.title) }
             }.let {
+                it.result.getOrThrow()
                 +"""
                     This prints:
                 """.trimIndent()
@@ -384,14 +309,13 @@ val readmeMd = sourceGitRepository.md {
                 exact tag predicates. `idsIn` matches the row ID, which can differ from the document's ID.
                 `updatedAt` filters the row's update timestamp using inclusive bounds.
 
-                For example, match bulk documents assigned to either team and exclude archived documents.
+                This filter matches bulk documents and excludes anything tagged as archived or a draft.
             """.trimIndent()
 
             example {
                 val filter = allOf(
                     tagsAll("bulk"),
-                    tagsAny("team:a", "team:b"),
-                    not(tagsAny("archived")),
+                    not(tagsAny("archived", "draft")),
                 )
 
                 val documents = store.find(filter, limit = 20)
@@ -447,37 +371,47 @@ val readmeMd = sourceGitRepository.md {
 
         subSection("Transactions") {
             +"""
-                Use `reExtract(preserveTimestamps = true)` to backfill extracted tags/text without
-                rewriting JSON or changing storage timestamps. Unchanged projections are skipped and
-                concurrent JSON changes win; audit after the pass before enabling dependent reads.
-
                 Single-statement writes commit automatically. Use `transact` to group operations atomically.
                 Updates lock the document row before running your callback and join the enclosing transaction.
                 Bulk inserts commit each chunk independently unless explicitly wrapped in `transact`.
 
-                The `transact` function supplies a store bound to one connection. Use that store for all operations
-                in the transaction, sequentially, and collect any flows before returning. Nested calls reuse the
-                transaction without creating savepoints. Keep update callbacks short because they hold a row lock.
+                Use the bound store that `transact` supplies, and keep update callbacks short because they hold
+                a row lock. To write across tables, import the `com.tryformation.pgdocstore.transact` extension
+                and bind each store inside `DataSource.transact`.
 
-                To update different tables and document types atomically, use the `DataSource.transact` extension
-                and bind each store to its transaction:
+                For example, save a document and its audit entry in one transaction.
+            """.trimIndent()
 
-                ```kotlin
-                import com.tryformation.pgdocstore.transact
+            example {
+                @Serializable
+                data class AuditEntry(
+                    val id: String,
+                    val documentId: String,
+                    val action: String,
+                )
 
-                dataSource.transact {
-                    val users = bind(userStore)
-                    val memberships = bind(membershipStore)
+                connectionPool.createDocStoreTable("doc_audit")
+                val auditStore = DocStore(
+                    dataSource = connectionPool,
+                    serializationStrategy = AuditEntry.serializer(),
+                    tableName = "doc_audit",
+                    idExtractor = AuditEntry::id,
+                )
 
-                    users.update(userId) { it.copy(/* user changes */) }
-                    memberships.update(membershipId) { it.copy(/* membership changes */) }
+                val document = MyModel(title = "Quarterly report")
+                val audit = AuditEntry(UUID.randomUUID().toString(), document.id, "created")
+                connectionPool.transact {
+                    bind(store).create(document)
+                    bind(auditStore).create(audit)
                 }
-                ```
+                check(store.getById(document.id) == document)
+                check(auditStore.getById(audit.id) == audit)
+            }.result.getOrThrow()
 
+            +"""
                 All participating stores must be concrete `DocStore<T>` instances created with the exact same
-                `DataSource` instance. `bind` returns an `IDocStore<T>` with its original serialization, tag, text,
-                and ID configuration. Original, unbound stores continue to use their own connections.
-                No schema changes or database constraints are required.
+                `DataSource` instance. `bind` returns an `IDocStore<T>` that uses the transaction connection and
+                keeps the original store's configuration.
 
                 The block returns its result and commits all bound-store writes together. An exception or cancellation
                 rolls them back together. Bound stores and transaction scopes expire when the block ends; later use
